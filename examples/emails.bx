@@ -1,0 +1,62 @@
+/*
+  Welcome emails through Amazon SQS: the web side puts one message per
+  new customer on a queue, and a worker takes them off, sends each email,
+  and deletes what it sent. A message the worker fails 5 times goes to a
+  dead-letter queue, to look at later.
+
+  Run it against AWS (credentials and region as the AWS SDKs find them),
+  or locally against ElasticMQ:
+
+    docker run -p 9324:9324 softwaremill/elasticmq-native
+    AWS_ENDPOINT_URL=http://localhost:9324 AWS_REGION=ca-central-1 \
+      AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test binx run emails.bx
+*/
+
+import sqs
+
+type Customer {
+  name: String
+  email: String
+  city: String
+}
+
+fn main() -> ! {
+  let q = sqs.connect()?
+
+  // The queues: failures go to "emails-failed" after 5 tries.
+  let failed = q.create_queue("emails-failed", sqs.queue())?
+  let url = q.create_queue("emails", sqs.queue().visibility(60_000).dead_letters(q.arn(failed)?, 5))?
+
+  // ---------------------------------------------------------------- the web side
+
+  let customers = [
+    Customer("Ana", "ana@example.com", "Montreal"),
+    Customer("Bruno", "bruno@example.com", "Québec"),
+    Customer("Chloé", "chloe@example.com", "Sherbrooke"),
+  ]
+  var batch: List[sqs.Outgoing] = []
+  for i in 0..customers.len() {
+    let c = customers[i]
+    batch.push(sqs.outgoing_with("c{i}", c.email, sqs.sending().attribute("name", sqs.text_attribute(c.name)).attribute("city", sqs.text_attribute(c.city))))
+  }
+  let sent = q.send_batch(url, batch)?
+  for f in sent.failed {
+    print("not queued: {f.entry} ({f.code})")
+  }
+
+  // ---------------------------------------------------------------- the worker
+
+  var done = 0
+  while done < sent.sent.len() {
+    let messages = q.receive(url, sqs.receiving().max(10).wait(20_000))?
+    var receipts: List[sqs.Receipt] = []
+    for m in messages {
+      print("Welcome, {m.text("name") ?? "?"} from {m.text("city") ?? "?"}! (to {m.body})")
+      receipts.push(sqs.receipt("r{receipts.len()}", m.receipt))
+    }
+    if receipts.len() > 0 {
+      done += q.delete_batch(url, receipts)?.done.len()
+    }
+  }
+  print("{done} emails sent")
+}

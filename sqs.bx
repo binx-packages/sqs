@@ -1,0 +1,1123 @@
+/*
+  sqs: Amazon SQS, written in BinX: queues standard and FIFO, messages
+  with attributes, batches, long polling, visibility, dead-letter
+  queues and moving their messages back, tags and permissions.
+
+    import sqs
+
+    fn main() -> ! {
+      let q = sqs.connect()?                     // region and credentials as the AWS SDKs find them
+      let url = q.queue_url("emails")?
+
+      q.send(url, "welcome ana@example.com")?
+
+      for m in q.receive(url, sqs.receiving().wait(20_000))? {
+        print(m.body)
+        q.delete(url, m.receipt)?
+      }
+    }
+
+  Every answer is checked: the MD5 sums SQS gives for what it received
+  and what it hands out are compared with the message's own, as the AWS
+  SDKs do, so a message changed on the way is a failure, never read.
+
+  The file reads top to bottom:
+
+    connecting       a client, from a session of the aws package
+    messages         what is received, and settings for sending
+    sending          one message, or ten at once
+    receiving        long polling, visibility, deleting
+    queues           creating, finding, listing, attributes, purging
+    dead letters     the queues that feed one, moving messages back
+    tags and access  tags, permissions
+    small pieces     JSON, MD5 checks
+*/
+
+import aws
+import base64
+import crypto
+import json
+
+// ================================================================ connecting
+
+/*
+  An SQS client: an aws.Session (region, credentials kept fresh, retries,
+  time limits, tracing) and nothing else, so copies are cheap and every
+  process can use the same one.
+*/
+type Client {
+  session: aws.Session
+
+  // The same client with a session's settings (another region, a time
+  // limit, retries, tracing...): `q.with_session(q.session.in_region("eu-west-3"))`.
+  fn with_session(self, s: aws.Session) -> Client {
+    Client(s)
+  }
+
+  // The client in another region.
+  fn in_region(self, region: String) -> Client {
+    Client(self.session.in_region(region))
+  }
+
+  // Each call waits at most `ms` milliseconds per attempt (30 s by default).
+  fn with_timeout(self, ms: Int) -> Client {
+    Client(self.session.with_timeout(ms))
+  }
+
+  // How many times in all a call is tried when it fails in a way worth
+  // trying again (3 by default).
+  fn with_attempts(self, n: Int) -> Client {
+    Client(self.session.with_attempts(n))
+  }
+
+  // Calls reported to `start` and `end`: see aws.Tracer.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Client {
+    Client(self.session.traced(start, end))
+  }
+
+  // ---------------------------------------------------------------- sending
+
+  // Sends `body` (text, up to 1 MiB with its attributes): the message's id.
+  fn send(self, url: String, body: String) -> String! {
+    self.send_with(url, body, sending())?.id
+  }
+
+  /*
+    Sends `body` with settings: a delay, a FIFO queue's group and
+    deduplication id, attributes. Gives its id, and its sequence number
+    on a FIFO queue.
+  */
+  fn send_with(self, url: String, body: String, s: Sending) -> Sent! {
+    check_body(body)?
+    var o = obj().text("QueueUrl", url).text("MessageBody", body)
+    o = with_sending(o, s)
+    let answer: SendAnswer? = json.decode(self.call("SendMessage", o)?)
+    let a = match answer {
+      some(v) -> v
+      none -> return unreadable("SendMessage")
+    }
+    check_md5("the message", body.to_bytes(), a.MD5OfMessageBody ?? "")?
+    if s.attributes.len() > 0 {
+      check_md5("its attributes", attributes_digest_input(s.attributes), a.MD5OfMessageAttributes ?? "")?
+    }
+    Sent("", a.MessageId, a.SequenceNumber ?? "")
+  }
+
+  /*
+    Sends up to 10 messages in one call. Each has an id of its own in
+    the batch (letters, digits, - and _). Gives what was sent and what
+    wasn't, each by its batch id: a batch can partly succeed.
+  */
+  fn send_batch(self, url: String, entries: List[Outgoing]) -> BatchSent! {
+    check_batch(entries.len())?
+    var items: List[String] = []
+    var ids: Map[String, Int] = {}
+    for i in 0..entries.len() {
+      let e = entries[i]
+      check_entry_id(e.id)?
+      if ids.has(e.id) {
+        return Invalid("sqs: two messages in the batch share the id {e.id}")
+      }
+      ids[e.id] = i
+      check_body(e.body)?
+      var o = obj().text("Id", e.id).text("MessageBody", e.body)
+      o = with_sending(o, e.settings)
+      items.push(o.done())
+    }
+
+    let answer: SendBatchAnswer? = json.decode(self.call("SendMessageBatch", obj().text("QueueUrl", url).raw("Entries", "[{items.join(",")}]"))?)
+    let a = match answer {
+      some(v) -> v
+      none -> return unreadable("SendMessageBatch")
+    }
+
+    var sent: List[Sent] = []
+    for s in a.Successful ?? [] {
+      let at = match ids[s.Id] {
+        some(i) -> i
+        none -> return unreadable("SendMessageBatch")
+      }
+      let e = entries[at]
+      check_md5("message {s.Id}", e.body.to_bytes(), s.MD5OfMessageBody ?? "")?
+      if e.settings.attributes.len() > 0 {
+        check_md5("message {s.Id}'s attributes", attributes_digest_input(e.settings.attributes), s.MD5OfMessageAttributes ?? "")?
+      }
+      sent.push(Sent(s.Id, s.MessageId, s.SequenceNumber ?? ""))
+    }
+    BatchSent(sent, failures(a.Failed ?? []))
+  }
+
+  // ---------------------------------------------------------------- receiving
+
+  /*
+    Receives up to `r.count` messages (1 by default, 10 at most). With a
+    wait (long polling: up to 20 s) SQS answers as soon as one arrives,
+    or empty when the wait ends; without, it answers at once, perhaps
+    empty even when the queue isn't. Each received message stays hidden
+    from others for the queue's visibility timeout (or `r.visibility`):
+    delete it when done, or it comes back.
+  */
+  fn receive(self, url: String, r: Receiving) -> List[Message]! {
+    var o = obj().text("QueueUrl", url).number("MaxNumberOfMessages", r.count)
+    o = o.raw("MessageSystemAttributeNames", "[\"All\"]").raw("MessageAttributeNames", "[\"All\"]")
+    if r.wait_ms >= 0 {
+      o = o.number("WaitTimeSeconds", seconds(r.wait_ms))
+    }
+    if r.visibility_ms >= 0 {
+      o = o.number("VisibilityTimeout", seconds(r.visibility_ms))
+    }
+    if r.attempt != "" {
+      o = o.text("ReceiveRequestAttemptId", r.attempt)
+    }
+
+    // A long poll waits up to 20 s for SQS's answer: the time limit
+    // covers it.
+    var c = self
+    if r.wait_ms > 0 {
+      c = Client(self.session.with_timeout(self.session.timeout_ms + r.wait_ms))
+    }
+    let answer: ReceiveAnswer? = json.decode(c.call("ReceiveMessage", o)?)
+    let a = match answer {
+      some(v) -> v
+      none -> return unreadable("ReceiveMessage")
+    }
+
+    var out: List[Message] = []
+    for m in a.Messages ?? [] {
+      check_md5("message {m.MessageId}", m.Body.to_bytes(), m.MD5OfBody)?
+      let attrs = attributes_of(m.MessageAttributes ?? {})?
+      if attrs.len() > 0 {
+        check_md5("message {m.MessageId}'s attributes", attributes_digest_input(attrs), m.MD5OfMessageAttributes ?? "")?
+      }
+      let system = m.Attributes ?? {}
+      out.push(Message(m.MessageId, m.Body, m.ReceiptHandle, attrs, system, (system["ApproximateReceiveCount"] ?? "0").to_int() ?? 0, system["MessageGroupId"] ?? "", system["SequenceNumber"] ?? ""))
+    }
+    out
+  }
+
+  // Deletes a received message: it's done, and never comes back.
+  fn delete(self, url: String, receipt: String) -> ! {
+    self.call("DeleteMessage", obj().text("QueueUrl", url).text("ReceiptHandle", receipt))?
+  }
+
+  // Deletes up to 10 received messages, each with an id of its own in
+  // the batch: gives the ids deleted and the failures.
+  fn delete_batch(self, url: String, entries: List[Receipt]) -> BatchDone! {
+    check_batch(entries.len())?
+    var items: List[String] = []
+    for e in entries {
+      check_entry_id(e.id)?
+      items.push(obj().text("Id", e.id).text("ReceiptHandle", e.receipt).done())
+    }
+    let answer: DoneBatchAnswer? = json.decode(self.call("DeleteMessageBatch", obj().text("QueueUrl", url).raw("Entries", "[{items.join(",")}]"))?)
+    batch_done(answer, "DeleteMessageBatch")
+  }
+
+  /*
+    Changes how long a received message stays hidden, from now: more
+    time to finish it (up to 12 hours from when it was received), or 0
+    to hand it back at once.
+  */
+  fn change_visibility(self, url: String, receipt: String, ms: Int) -> ! {
+    check_visibility(ms)?
+    self.call("ChangeMessageVisibility", obj().text("QueueUrl", url).text("ReceiptHandle", receipt).number("VisibilityTimeout", seconds(ms)))?
+  }
+
+  // `change_visibility` for up to 10 messages at once.
+  fn change_visibility_batch(self, url: String, entries: List[Receipt], ms: Int) -> BatchDone! {
+    check_batch(entries.len())?
+    check_visibility(ms)?
+    var items: List[String] = []
+    for e in entries {
+      check_entry_id(e.id)?
+      items.push(obj().text("Id", e.id).text("ReceiptHandle", e.receipt).number("VisibilityTimeout", seconds(ms)).done())
+    }
+    let answer: DoneBatchAnswer? = json.decode(self.call("ChangeMessageVisibilityBatch", obj().text("QueueUrl", url).raw("Entries", "[{items.join(",")}]"))?)
+    batch_done(answer, "ChangeMessageVisibilityBatch")
+  }
+
+  // ---------------------------------------------------------------- queues
+
+  /*
+    Creates a queue and gives its address. A name ending in ".fifo"
+    makes a FIFO queue (`queue().fifo()` is then set by itself). If it
+    exists already with the same settings, it's the same address; with
+    others, a Conflict.
+  */
+  fn create_queue(self, name: String, settings: QueueSettings) -> String! {
+    check_queue_name(name)?
+    var attrs = settings.attributes
+    if name.ends_with(".fifo") {
+      attrs["FifoQueue"] = "true"
+    }
+    var o = obj().text("QueueName", name)
+    if attrs.len() > 0 {
+      o = o.raw("Attributes", json.encode(attrs))
+    }
+    if settings.tags.len() > 0 {
+      o = o.raw("tags", json.encode(settings.tags))
+    }
+    let answer: UrlAnswer? = json.decode(self.call("CreateQueue", o)?)
+    match answer {
+      some(a) -> return a.QueueUrl
+      none -> return unreadable("CreateQueue")
+    }
+  }
+
+  // A queue's address from its name (NotFound if there's none).
+  fn queue_url(self, name: String) -> String! {
+    let answer: UrlAnswer? = json.decode(self.call("GetQueueUrl", obj().text("QueueName", name))?)
+    match answer {
+      some(a) -> return a.QueueUrl
+      none -> return unreadable("GetQueueUrl")
+    }
+  }
+
+  // A queue in another AWS account, by the account's id.
+  fn queue_url_of(self, name: String, account: String) -> String! {
+    let answer: UrlAnswer? = json.decode(self.call("GetQueueUrl", obj().text("QueueName", name).text("QueueOwnerAWSAccountId", account))?)
+    match answer {
+      some(a) -> return a.QueueUrl
+      none -> return unreadable("GetQueueUrl")
+    }
+  }
+
+  // Every queue whose name starts with `prefix` ("" for all), across
+  // every page of SQS's answer.
+  fn queues(self, prefix: String) -> List[String]! {
+    var out: List[String] = []
+    var next = ""
+    while true {
+      var o = obj().number("MaxResults", 1000)
+      if prefix != "" {
+        o = o.text("QueueNamePrefix", prefix)
+      }
+      if next != "" {
+        o = o.text("NextToken", next)
+      }
+      let answer: ListAnswer? = json.decode(self.call("ListQueues", o)?)
+      let a = match answer {
+        some(v) -> v
+        none -> return unreadable("ListQueues")
+      }
+      for u in a.QueueUrls ?? [] {
+        out.push(u)
+      }
+      next = a.NextToken ?? ""
+      if next == "" {
+        return out
+      }
+    }
+  }
+
+  // Deletes a queue and its messages. AWS takes up to 60 s to finish;
+  // a queue of the same name can be created again only after that.
+  fn delete_queue(self, url: String) -> ! {
+    self.call("DeleteQueue", obj().text("QueueUrl", url))?
+  }
+
+  // Deletes every message in a queue (once per 60 s: Conflict before).
+  fn purge(self, url: String) -> ! {
+    self.call("PurgeQueue", obj().text("QueueUrl", url))?
+  }
+
+  /*
+    A queue's attributes, by AWS's names: "ApproximateNumberOfMessages",
+    "VisibilityTimeout", "RedrivePolicy", "QueueArn"... `["All"]` for
+    every one.
+  */
+  fn attributes(self, url: String, names: List[String]) -> Map[String, String]! {
+    let answer: AttributesAnswer? = json.decode(self.call("GetQueueAttributes", obj().text("QueueUrl", url).raw("AttributeNames", json.encode(names)))?)
+    match answer {
+      some(a) -> return a.Attributes ?? {}
+      none -> return unreadable("GetQueueAttributes")
+    }
+  }
+
+  // Changes a queue's attributes (see `queue()` for the usual ones).
+  fn set_attributes(self, url: String, settings: QueueSettings) -> ! {
+    if settings.attributes.len() > 0 {
+      self.call("SetQueueAttributes", obj().text("QueueUrl", url).raw("Attributes", json.encode(settings.attributes)))?
+    }
+    if settings.tags.len() > 0 {
+      self.tag(url, settings.tags)?
+    }
+  }
+
+  // How many messages wait, are being worked on, and are delayed:
+  // approximate, as SQS counts them.
+  fn counts(self, url: String) -> Counts! {
+    let a = self.attributes(url, ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"])?
+    Counts((a["ApproximateNumberOfMessages"] ?? "0").to_int() ?? 0, (a["ApproximateNumberOfMessagesNotVisible"] ?? "0").to_int() ?? 0, (a["ApproximateNumberOfMessagesDelayed"] ?? "0").to_int() ?? 0)
+  }
+
+  // The queue's ARN (what policies and dead-letter settings name).
+  fn arn(self, url: String) -> String! {
+    let a = self.attributes(url, ["QueueArn"])?
+    match a["QueueArn"] {
+      some(arn) -> return arn
+      none -> return unreadable("GetQueueAttributes")
+    }
+  }
+
+  // ---------------------------------------------------------------- dead letters
+
+  // The queues whose dead-letter queue is `url`, across every page.
+  fn dead_letter_sources(self, url: String) -> List[String]! {
+    var out: List[String] = []
+    var next = ""
+    while true {
+      var o = obj().text("QueueUrl", url).number("MaxResults", 1000)
+      if next != "" {
+        o = o.text("NextToken", next)
+      }
+      let answer: ListAnswer? = json.decode(self.call("ListDeadLetterSourceQueues", o)?)
+      let a = match answer {
+        some(v) -> v
+        none -> return unreadable("ListDeadLetterSourceQueues")
+      }
+      for u in a.queueUrls ?? [] {
+        out.push(u)
+      }
+      next = a.NextToken ?? ""
+      if next == "" {
+        return out
+      }
+    }
+  }
+
+  /*
+    Moves the messages of a dead-letter queue (`source`, an ARN) back to
+    the queues they came from, or to `destination` ("" for where they
+    came from), at most `per_second` a second (0 for as fast as SQS
+    goes). Gives the task's handle, for `cancel_move`.
+  */
+  fn move_messages(self, source: String, destination: String, per_second: Int) -> String! {
+    var o = obj().text("SourceArn", source)
+    if destination != "" {
+      o = o.text("DestinationArn", destination)
+    }
+    if per_second > 0 {
+      o = o.number("MaxNumberOfMessagesPerSecond", per_second)
+    }
+    let answer: MoveAnswer? = json.decode(self.call("StartMessageMoveTask", o)?)
+    match answer {
+      some(a) -> {
+        match a.TaskHandle {
+          some(h) -> return h
+          none -> return unreadable("StartMessageMoveTask")
+        }
+      }
+      none -> return unreadable("StartMessageMoveTask")
+    }
+  }
+
+  // Stops a move: how many messages it had moved.
+  fn cancel_move(self, handle: String) -> Int! {
+    let answer: MoveAnswer? = json.decode(self.call("CancelMessageMoveTask", obj().text("TaskHandle", handle))?)
+    match answer {
+      some(a) -> return a.ApproximateNumberOfMessagesMoved ?? 0
+      none -> return unreadable("CancelMessageMoveTask")
+    }
+  }
+
+  // The latest moves from a dead-letter queue (its ARN), newest first.
+  fn moves(self, source: String) -> List[Move]! {
+    let answer: MovesAnswer? = json.decode(self.call("ListMessageMoveTasks", obj().text("SourceArn", source).number("MaxResults", 10))?)
+    let a = match answer {
+      some(v) -> v
+      none -> return unreadable("ListMessageMoveTasks")
+    }
+    var out: List[Move] = []
+    for r in a.Results ?? [] {
+      out.push(Move(r.TaskHandle ?? "", r.Status ?? "", r.SourceArn ?? "", r.DestinationArn ?? "", r.ApproximateNumberOfMessagesMoved ?? 0, r.ApproximateNumberOfMessagesToMove ?? 0, r.MaxNumberOfMessagesPerSecond ?? 0, r.FailureReason ?? "", r.StartedTimestamp ?? 0))
+    }
+    out
+  }
+
+  // ---------------------------------------------------------------- tags and access
+
+  // Adds tags to a queue (or changes their values).
+  fn tag(self, url: String, tags: Map[String, String]) -> ! {
+    self.call("TagQueue", obj().text("QueueUrl", url).raw("Tags", json.encode(tags)))?
+  }
+
+  // Removes tags from a queue.
+  fn untag(self, url: String, keys: List[String]) -> ! {
+    self.call("UntagQueue", obj().text("QueueUrl", url).raw("TagKeys", json.encode(keys)))?
+  }
+
+  // A queue's tags.
+  fn tags(self, url: String) -> Map[String, String]! {
+    let answer: TagsAnswer? = json.decode(self.call("ListQueueTags", obj().text("QueueUrl", url))?)
+    match answer {
+      some(a) -> return a.Tags ?? {}
+      none -> return unreadable("ListQueueTags")
+    }
+  }
+
+  /*
+    Lets other AWS accounts use a queue: `actions` like "SendMessage" or
+    "ReceiveMessage" ("*" for all), under a `label` to remove it by.
+    (A queue policy, through `set_attributes`, says more.)
+  */
+  fn allow(self, url: String, label: String, accounts: List[String], actions: List[String]) -> ! {
+    self.call("AddPermission", obj().text("QueueUrl", url).text("Label", label).raw("AWSAccountIds", json.encode(accounts)).raw("Actions", json.encode(actions)))?
+  }
+
+  // Removes what `allow` gave under `label`.
+  fn disallow(self, url: String, label: String) -> ! {
+    self.call("RemovePermission", obj().text("QueueUrl", url).text("Label", label))?
+  }
+
+  // ---------------------------------------------------------------- calling
+
+  private fn call(self, op: String, o: Obj) -> String! {
+    self.session.call_json("sqs", "AmazonSQS.{op}", o.done())
+  }
+}
+
+// A client whose region and credentials are found as the AWS SDKs find
+// them (see the aws package).
+fn connect() -> Client! {
+  Client(aws.session()?)
+}
+
+// A client from a session made yourself.
+fn client(s: aws.Session) -> Client {
+  Client(s)
+}
+
+// ================================================================ messages
+
+// A received message.
+type Message {
+  id: String
+  body: String
+
+  // What deletes it or changes its visibility (changes each time it's
+  // received).
+  receipt: String
+
+  // Its attributes, as sent.
+  attributes: Map[String, Attribute]
+
+  // What SQS adds: "SentTimestamp", "ApproximateFirstReceiveTimestamp",
+  // "SenderId", "AWSTraceHeader"...
+  system: Map[String, String]
+
+  // How many times it has been received, this time included.
+  receive_count: Int
+
+  // A FIFO queue's group and sequence number ("" otherwise).
+  group: String
+  sequence: String
+
+  // A text attribute ("String" or "Number"): none if it's missing or binary.
+  fn text(self, name: String) -> String? {
+    match self.attributes[name] {
+      some(a) -> if a.is_binary() { none } else { a.text_value }
+      none -> none
+    }
+  }
+}
+
+/*
+  A message attribute: its type ("String", "Number", "Binary", or one of
+  those followed by a dot and a name of yours: "Number.cents") and its
+  value.
+*/
+type Attribute {
+  data_type: String
+  text_value: String
+  binary_value: Bytes
+
+  fn is_binary(self) -> Bool {
+    self.data_type == "Binary" or self.data_type.starts_with("Binary.")
+  }
+}
+
+fn text_attribute(value: String) -> Attribute {
+  Attribute("String", value, "".to_bytes())
+}
+
+fn number_attribute(value: Int) -> Attribute {
+  Attribute("Number", "{value}", "".to_bytes())
+}
+
+fn binary_attribute(value: Bytes) -> Attribute {
+  Attribute("Binary", "", value)
+}
+
+/*
+  Settings for sending, chained:
+
+    sqs.sending().delay(30_000).attribute("city", sqs.text_attribute("Montreal"))
+    sqs.sending().group("customer-7").dedup("order-1043")      // FIFO queues
+*/
+type Sending {
+  delay_ms: Int
+  group_id: String
+  dedup_id: String
+  attributes: Map[String, Attribute]
+  trace: String
+
+  // Hidden for `ms` milliseconds after sending (rounded up to seconds,
+  // up to 15 minutes). Standard queues only: FIFO queues delay the
+  // whole queue.
+  fn delay(self, ms: Int) -> Sending {
+    var s = self
+    s.delay_ms = ms
+    s
+  }
+
+  // A FIFO queue's message group: messages of one group are received in
+  // order, one at a time.
+  fn group(self, id: String) -> Sending {
+    var s = self
+    s.group_id = id
+    s
+  }
+
+  // A FIFO queue's deduplication id: a second message with the same id
+  // within 5 minutes is accepted but not delivered. Not needed when the
+  // queue deduplicates by content.
+  fn dedup(self, id: String) -> Sending {
+    var s = self
+    s.dedup_id = id
+    s
+  }
+
+  // An attribute (up to 10 per message).
+  fn attribute(self, name: String, value: Attribute) -> Sending {
+    var s = self
+    s.attributes[name] = value
+    s
+  }
+
+  // An AWS X-Ray trace header, carried to the receiver in
+  // `system["AWSTraceHeader"]`.
+  fn trace_header(self, header: String) -> Sending {
+    var s = self
+    s.trace = header
+    s
+  }
+}
+
+fn sending() -> Sending {
+  Sending(-1, "", "", {}, "")
+}
+
+// One message in a batch: its id in the batch, its body, its settings.
+type Outgoing {
+  id: String
+  body: String
+  settings: Sending
+}
+
+fn outgoing(id: String, body: String) -> Outgoing {
+  Outgoing(id, body, sending())
+}
+
+fn outgoing_with(id: String, body: String, s: Sending) -> Outgoing {
+  Outgoing(id, body, s)
+}
+
+// What sending gave: the id in the batch ("" for one message), SQS's id
+// for the message, and its sequence number on a FIFO queue.
+type Sent {
+  entry: String
+  id: String
+  sequence: String
+}
+
+// A batch: what was sent, and what wasn't.
+type BatchSent {
+  sent: List[Sent]
+  failed: List[BatchFailure]
+}
+
+// One message of a batch that failed: its id in the batch, AWS's code
+// and message, and whether it was the sender's mistake (`by_sender`:
+// don't just try again) or SQS's.
+type BatchFailure {
+  entry: String
+  code: String
+  message: String
+  by_sender: Bool
+}
+
+// A received message in a batch delete or visibility change.
+type Receipt {
+  id: String
+  receipt: String
+}
+
+fn receipt(id: String, receipt: String) -> Receipt {
+  Receipt(id, receipt)
+}
+
+// A batch delete or visibility change: the ids done, and the failures.
+type BatchDone {
+  done: List[String]
+  failed: List[BatchFailure]
+}
+
+/*
+  Settings for receiving, chained:
+
+    sqs.receiving().max(10).wait(20_000).visibility(60_000)
+*/
+type Receiving {
+  count: Int
+  wait_ms: Int
+  visibility_ms: Int
+  attempt: String
+
+  // Up to `n` messages at once (1 to 10).
+  fn max(self, n: Int) -> Receiving {
+    var r = self
+    r.count = if n < 1 { 1 } else if n > 10 { 10 } else { n }
+    r
+  }
+
+  // Waits up to `ms` milliseconds for a message (long polling, up to
+  // 20 s): fewer empty answers, and lower cost.
+  fn wait(self, ms: Int) -> Receiving {
+    var r = self
+    r.wait_ms = if ms < 0 { 0 } else if ms > 20_000 { 20_000 } else { ms }
+    r
+  }
+
+  // How long the messages received stay hidden from others, instead of
+  // the queue's setting (up to 12 hours).
+  fn visibility(self, ms: Int) -> Receiving {
+    var r = self
+    r.visibility_ms = ms
+    r
+  }
+
+  // FIFO queues: an id for this receive, so trying it again after a
+  // network failure gives the same messages.
+  fn attempt_id(self, id: String) -> Receiving {
+    var r = self
+    r.attempt = id
+    r
+  }
+}
+
+fn receiving() -> Receiving {
+  Receiving(1, -1, -1, "")
+}
+
+/*
+  A queue's settings, chained, for `create_queue` and `set_attributes`:
+
+    sqs.queue().visibility(60_000).retention(4 * 86_400_000).dead_letters(dlq_arn, 5)
+*/
+type QueueSettings {
+  attributes: Map[String, String]
+  tags: Map[String, String]
+
+  fn set(self, name: String, value: String) -> QueueSettings {
+    var q = self
+    q.attributes[name] = value
+    q
+  }
+
+  // How long a received message stays hidden (30 s by default, up to 12 h).
+  fn visibility(self, ms: Int) -> QueueSettings {
+    self.set("VisibilityTimeout", "{seconds(ms)}")
+  }
+
+  // How long messages are kept (4 days by default; 1 minute to 14 days).
+  fn retention(self, ms: Int) -> QueueSettings {
+    self.set("MessageRetentionPeriod", "{seconds(ms)}")
+  }
+
+  // Every message hidden for `ms` after it's sent (up to 15 minutes).
+  fn delay(self, ms: Int) -> QueueSettings {
+    self.set("DelaySeconds", "{seconds(ms)}")
+  }
+
+  // How long receiving waits for messages by default (long polling, up to 20 s).
+  fn wait(self, ms: Int) -> QueueSettings {
+    self.set("ReceiveMessageWaitTimeSeconds", "{seconds(ms)}")
+  }
+
+  // The largest message accepted, in bytes (up to 1 MiB).
+  fn max_size(self, bytes: Int) -> QueueSettings {
+    self.set("MaximumMessageSize", "{bytes}")
+  }
+
+  // After `tries` receives without being deleted, a message goes to the
+  // dead-letter queue `arn`.
+  fn dead_letters(self, arn: String, tries: Int) -> QueueSettings {
+    self.set("RedrivePolicy", "\{\"deadLetterTargetArn\":{json.encode(arn)},\"maxReceiveCount\":{tries}}")
+  }
+
+  // On a dead-letter queue: which queues may use it ("allowAll",
+  // "denyAll", or "byQueue" with their ARNs).
+  fn allow_sources(self, permission: String, arns: List[String]) -> QueueSettings {
+    if permission == "byQueue" {
+      return self.set("RedriveAllowPolicy", "\{\"redrivePermission\":\"byQueue\",\"sourceQueueArns\":{json.encode(arns)}}")
+    }
+    self.set("RedriveAllowPolicy", "\{\"redrivePermission\":{json.encode(permission)}}")
+  }
+
+  // FIFO: deduplicate by the body's SHA-256, without ids.
+  fn dedup_by_content(self) -> QueueSettings {
+    self.set("ContentBasedDeduplication", "true")
+  }
+
+  // FIFO high throughput: deduplicate and limit per message group.
+  fn high_throughput(self) -> QueueSettings {
+    self.set("DeduplicationScope", "messageGroup").set("FifoThroughputLimit", "perMessageGroupId")
+  }
+
+  // Encrypted with SQS's own keys (SSE-SQS).
+  fn encrypted(self) -> QueueSettings {
+    self.set("SqsManagedSseEnabled", "true")
+  }
+
+  // Encrypted with a KMS key, reused for `reuse_ms` (1 minute to 24 hours).
+  fn encrypted_with(self, kms_key: String, reuse_ms: Int) -> QueueSettings {
+    self.set("KmsMasterKeyId", kms_key).set("KmsDataKeyReusePeriodSeconds", "{seconds(reuse_ms)}")
+  }
+
+  // The queue's access policy (JSON).
+  fn policy(self, json_text: String) -> QueueSettings {
+    self.set("Policy", json_text)
+  }
+
+  // A tag (only when creating: `tag` changes them after).
+  fn tag(self, key: String, value: String) -> QueueSettings {
+    var q = self
+    q.tags[key] = value
+    q
+  }
+}
+
+fn queue() -> QueueSettings {
+  QueueSettings({}, {})
+}
+
+// Approximate message counts: waiting, being worked on, delayed.
+type Counts {
+  waiting: Int
+  in_flight: Int
+  delayed: Int
+}
+
+// A move of messages from a dead-letter queue.
+type Move {
+  handle: String
+  status: String
+  source: String
+  destination: String
+  moved: Int
+  to_move: Int
+  per_second: Int
+  failure: String
+  started_ms: Int
+}
+
+// ================================================================ checks
+
+private fn check_body(body: String) -> ! {
+  if body == "" {
+    return Invalid("sqs: a message can't be empty")
+  }
+  if body.len() > 1_048_576 {
+    return Invalid("sqs: a message is at most 1 MiB, this one is {body.len()} bytes")
+  }
+  // SQS takes only these characters: tab, line feed, carriage return,
+  // and from space on, but not the UTF-16 surrogates or U+FFFE/U+FFFF.
+  for i in 0..body.len() {
+    let b = body.byte(i)
+    if b < 32 and b != 9 and b != 10 and b != 13 {
+      return Invalid("sqs: SQS doesn't take the control character {b} in a message: encode it (base64, JSON)")
+    }
+  }
+}
+
+private fn check_batch(n: Int) -> ! {
+  if n < 1 or n > 10 {
+    return Invalid("sqs: a batch has 1 to 10 messages, not {n}")
+  }
+}
+
+private fn check_entry_id(id: String) -> ! {
+  if id == "" or id.len() > 80 {
+    return Invalid("sqs: a batch id has 1 to 80 characters: {json.encode(id)}")
+  }
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95) {
+      return Invalid("sqs: a batch id has letters, digits, - and _ only: {json.encode(id)}")
+    }
+  }
+}
+
+private fn check_queue_name(name: String) -> ! {
+  let base = if name.ends_with(".fifo") { name.slice(0, name.len() - 5) } else { name }
+  if base == "" or name.len() > 80 {
+    return Invalid("sqs: a queue's name has 1 to 80 characters: {json.encode(name)}")
+  }
+  for i in 0..base.len() {
+    let b = base.byte(i)
+    if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95) {
+      return Invalid("sqs: a queue's name has letters, digits, - and _ only (and .fifo at the end): {json.encode(name)}")
+    }
+  }
+}
+
+private fn check_visibility(ms: Int) -> ! {
+  if ms < 0 or ms > 43_200_000 {
+    return Invalid("sqs: a visibility timeout is 0 to 12 hours, not {ms} ms")
+  }
+}
+
+// Milliseconds as SQS's whole seconds, rounded up.
+private fn seconds(ms: Int) -> Int {
+  if ms <= 0 { 0 } else { (ms + 999) / 1000 }
+}
+
+// ================================================================ small pieces
+
+private fn with_sending(o: Obj, s: Sending) -> Obj {
+  var out = o
+  if s.delay_ms >= 0 {
+    out = out.number("DelaySeconds", seconds(s.delay_ms))
+  }
+  if s.group_id != "" {
+    out = out.text("MessageGroupId", s.group_id)
+  }
+  if s.dedup_id != "" {
+    out = out.text("MessageDeduplicationId", s.dedup_id)
+  }
+  if s.attributes.len() > 0 {
+    var parts: List[String] = []
+    for name in sorted(s.attributes.keys()) {
+      let a = s.attributes[name] ?? text_attribute("")
+      if a.is_binary() {
+        parts.push("{json.encode(name)}:\{\"DataType\":{json.encode(a.data_type)},\"BinaryValue\":{json.encode(base64.encode(a.binary_value))}}")
+      } else {
+        parts.push("{json.encode(name)}:\{\"DataType\":{json.encode(a.data_type)},\"StringValue\":{json.encode(a.text_value)}}")
+      }
+    }
+    out = out.raw("MessageAttributes", "\{{parts.join(",")}}")
+  }
+  if s.trace != "" {
+    out = out.raw("MessageSystemAttributes", "\{\"AWSTraceHeader\":\{\"DataType\":\"String\",\"StringValue\":{json.encode(s.trace)}}}")
+  }
+  out
+}
+
+// A JSON object, written piece by piece: only what's set is sent.
+type Obj {
+  parts: List[String]
+
+  fn text(self, name: String, value: String) -> Obj {
+    self.raw(name, json.encode(value))
+  }
+
+  fn number(self, name: String, value: Int) -> Obj {
+    self.raw(name, "{value}")
+  }
+
+  fn raw(self, name: String, value: String) -> Obj {
+    var o = self
+    o.parts.push("\"{name}\":{value}")
+    o
+  }
+
+  fn done(self) -> String {
+    "\{{self.parts.join(",")}}"
+  }
+}
+
+private fn obj() -> Obj {
+  Obj([])
+}
+
+private fn unreadable(op: String) -> Error {
+  var out: Error? = none
+  fail_unreadable(op) catch e { out = e }
+  out ?? panic("sqs: no failure")
+}
+
+private fn fail_unreadable(op: String) -> ! {
+  Failed("sqs: the answer to {op} can't be read")
+}
+
+private fn failures(xs: List[FailedEntry]) -> List[BatchFailure] {
+  var out: List[BatchFailure] = []
+  for f in xs {
+    out.push(BatchFailure(f.Id, f.Code, f.Message ?? "", f.SenderFault))
+  }
+  out
+}
+
+private fn batch_done(answer: DoneBatchAnswer?, op: String) -> BatchDone! {
+  let a = match answer {
+    some(v) -> v
+    none -> return unreadable(op)
+  }
+  var done: List[String] = []
+  for s in a.Successful ?? [] {
+    done.push(s.Id)
+  }
+  BatchDone(done, failures(a.Failed ?? []))
+}
+
+private fn attributes_of(raw: Map[String, RawAttribute]) -> Map[String, Attribute]! {
+  var out: Map[String, Attribute] = {}
+  for name in raw.keys() {
+    let r = raw[name] ?? RawAttribute("String", none, none)
+    if r.DataType == "Binary" or r.DataType.starts_with("Binary.") {
+      let bytes = match base64.decode(r.BinaryValue ?? "") {
+        some(b) -> b
+        none -> return Failed("sqs: the attribute {name} isn't valid base64")
+      }
+      out[name] = Attribute(r.DataType, "", bytes)
+    } else {
+      out[name] = Attribute(r.DataType, r.StringValue ?? "", "".to_bytes())
+    }
+  }
+  out
+}
+
+/*
+  The MD5 checks. SQS gives the MD5 of each body and of the attributes,
+  encoded as: for each attribute by name, in byte order, the name's
+  length (4 bytes, big-endian) and the name, the type's length and the
+  type, 1 for text or 2 for binary, then the value's length and the
+  value.
+*/
+private fn check_md5(what: String, data: Bytes, given: String) -> ! {
+  let own = crypto.md5(data).hex()
+  if given.lower() != own {
+    return Failed("sqs: {what} changed on the way: its MD5 is {own}, SQS says {given}", {"broken": "yes"})
+  }
+}
+
+private fn attributes_digest_input(attrs: Map[String, Attribute]) -> Bytes {
+  var out = "".to_bytes()
+  for name in sorted(attrs.keys()) {
+    let a = attrs[name] ?? text_attribute("")
+    out = out + with_length(name.to_bytes()) + with_length(a.data_type.to_bytes())
+    if a.is_binary() {
+      out = out + (Bytes.from_list([2]) ?? "".to_bytes()) + with_length(a.binary_value)
+    } else {
+      out = out + (Bytes.from_list([1]) ?? "".to_bytes()) + with_length(a.text_value.to_bytes())
+    }
+  }
+  out
+}
+
+private fn with_length(b: Bytes) -> Bytes {
+  let n = b.len()
+  (Bytes.from_list([(n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255]) ?? "".to_bytes()) + b
+}
+
+private fn sorted(xs: List[String]) -> List[String] {
+  aws.sorted(xs)
+}
+
+// ---------------------------------------------------------------- SQS's answers
+
+type SendAnswer {
+  MessageId: String
+  MD5OfMessageBody: String?
+  MD5OfMessageAttributes: String?
+  SequenceNumber: String?
+}
+
+type SentEntry {
+  Id: String
+  MessageId: String
+  MD5OfMessageBody: String?
+  MD5OfMessageAttributes: String?
+  SequenceNumber: String?
+}
+
+type FailedEntry {
+  Id: String
+  Code: String
+  Message: String?
+  SenderFault: Bool
+}
+
+type SendBatchAnswer {
+  Successful: List[SentEntry]?
+  Failed: List[FailedEntry]?
+}
+
+type DoneEntry {
+  Id: String
+}
+
+type DoneBatchAnswer {
+  Successful: List[DoneEntry]?
+  Failed: List[FailedEntry]?
+}
+
+type RawAttribute {
+  DataType: String
+  StringValue: String?
+  BinaryValue: String?
+}
+
+type RawMessage {
+  MessageId: String
+  ReceiptHandle: String
+  MD5OfBody: String
+  Body: String
+  Attributes: Map[String, String]?
+  MD5OfMessageAttributes: String?
+  MessageAttributes: Map[String, RawAttribute]?
+}
+
+type ReceiveAnswer {
+  Messages: List[RawMessage]?
+}
+
+type UrlAnswer {
+  QueueUrl: String
+}
+
+type ListAnswer {
+  QueueUrls: List[String]?
+  queueUrls: List[String]?
+  NextToken: String?
+}
+
+type AttributesAnswer {
+  Attributes: Map[String, String]?
+}
+
+type TagsAnswer {
+  Tags: Map[String, String]?
+}
+
+type MoveAnswer {
+  TaskHandle: String?
+  ApproximateNumberOfMessagesMoved: Int?
+}
+
+type MoveResult {
+  TaskHandle: String?
+  Status: String?
+  SourceArn: String?
+  DestinationArn: String?
+  MaxNumberOfMessagesPerSecond: Int?
+  ApproximateNumberOfMessagesMoved: Int?
+  ApproximateNumberOfMessagesToMove: Int?
+  FailureReason: String?
+  StartedTimestamp: Int?
+}
+
+type MovesAnswer {
+  Results: List[MoveResult]?
+}

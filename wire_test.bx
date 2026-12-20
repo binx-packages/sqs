@@ -1,0 +1,382 @@
+// What ElasticMQ can't show, from pretend servers: AWS's errors and
+// throttling, answers changed on the way or unreadable, settings
+// ElasticMQ ignores, and exactly what each call sends. Each test has its
+// own port, from 23501.
+
+import aws
+import env
+import http
+import json
+import net
+import sqs
+
+// A pretend SQS on `port`, giving `answers` in turn (then a 500). Each
+// request it gets is sent to the channel returned, as "target body".
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[String] {
+  let seen: Channel[String] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[String], next: Channel[http.Response]) -> http.Response {
+  seen.send("{req.header("x-amz-target") ?? "-"} {req.body}")
+  next.receive() ?? http.text("no more answers").status(500)
+}
+
+fn ok(body: String) -> http.Response {
+  http.text(body)
+}
+
+fn aws_error(status: Int, code: String, message: String) -> http.Response {
+  http.text("\{\"__type\":\"com.amazonaws.sqs#{code}\",\"message\":\"{message}\"}").status(status).with_header("x-amzn-RequestId", "req-1").with_header("x-amzn-query-error", "AWS.SimpleQueueService.{code};Sender")
+}
+
+fn client(port: Int) -> sqs.Client {
+  env.set("AWS_ENDPOINT_URL", "http://127.0.0.1:{port}") catch e { panic(e.message) }
+  sqs.client(aws.session_with("ca-central-1", aws.credentials("test", "test", "")))
+}
+
+fn got(seen: Channel[String]) -> String {
+  seen.receive() ?? "nothing"
+}
+
+fn said(r: String!) -> String {
+  match r {
+    ok(v) -> v
+    err(e) -> e.message
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Forbidden -> "Forbidden"
+    _ -> "Failed"
+  }
+}
+
+fn failed(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+// MD5 of "hi" and of "x", as SQS would give them.
+fn md5_hi() -> String {
+  "49f68a5c8493ec2c0bf489821c21fc3b"
+}
+
+// What a request carried: its operation and body.
+type Seen {
+  target: String
+  body: String
+}
+
+fn next_seen(seen: Channel[String]) -> Seen {
+  let line = seen.receive() ?? "- -"
+  let at = line.find(" ") ?? 0
+  Seen(line.slice(0, at), line.slice(at + 1, line.len()))
+}
+
+type WithAttributes {
+  QueueUrl: String?
+  QueueName: String?
+  Attributes: Map[String, String]?
+}
+
+fn attributes_sent(seen: Channel[String]) -> Map[String, String] {
+  let s = next_seen(seen)
+  let b: WithAttributes? = json.decode(s.body)
+  match b {
+    some(v) -> v.Attributes ?? {}
+    none -> panic("not JSON: {s.body}")
+  }
+}
+
+// ================================================================ what's sent
+
+fn test_every_queue_setting_reaches_sqs() -> ! {
+  let seen = pretend(23501, [ok("\{}"), ok("\{}"), ok("\{\"QueueUrl\":\"u\"}")])
+  let q = client(23501)
+  q.set_attributes("u", sqs.queue().retention(86_400_000).allow_sources("byQueue", ["arn:a"]).encrypted().high_throughput().policy("\{}").max_size(2048))?
+  let a = attributes_sent(seen)
+  assert_eq(a["MessageRetentionPeriod"] ?? "-", "86400")
+  assert_eq(a["RedriveAllowPolicy"] ?? "-", "\{\"redrivePermission\":\"byQueue\",\"sourceQueueArns\":[\"arn:a\"]}")
+  assert_eq(a["SqsManagedSseEnabled"] ?? "-", "true")
+  assert_eq(a["DeduplicationScope"] ?? "-", "messageGroup")
+  assert_eq(a["FifoThroughputLimit"] ?? "-", "perMessageGroupId")
+  assert_eq(a["Policy"] ?? "-", "\{}")
+  assert_eq(a["MaximumMessageSize"] ?? "-", "2048")
+
+  q.set_attributes("u", sqs.queue().allow_sources("denyAll", []).encrypted_with("alias/sqs", 300_000))?
+  let b = attributes_sent(seen)
+  assert_eq(b["RedriveAllowPolicy"] ?? "-", "\{\"redrivePermission\":\"denyAll\"}")
+  assert_eq(b["KmsMasterKeyId"] ?? "-", "alias/sqs")
+  assert_eq(b["KmsDataKeyReusePeriodSeconds"] ?? "-", "300")
+
+  // Nothing to change: nothing sent.
+  q.set_attributes("u", sqs.queue())?
+  assert_eq(q.queue_url_of("orders", "123456789012")?, "u")
+  assert_eq(next_seen(seen).body, "\{\"QueueName\":\"orders\",\"QueueOwnerAWSAccountId\":\"123456789012\"}")
+}
+
+fn test_permissions_and_moves_send_what_sqs_wants() -> ! {
+  let seen = pretend(23502, [ok("\{}"), ok("\{}"), ok("\{\"TaskHandle\":\"h1\"}"), ok("\{\"ApproximateNumberOfMessagesMoved\":4}"), ok("\{\"Results\":[\{\"TaskHandle\":\"h1\",\"Status\":\"RUNNING\",\"SourceArn\":\"arn:dlq\",\"DestinationArn\":\"arn:q\",\"MaxNumberOfMessagesPerSecond\":5,\"ApproximateNumberOfMessagesMoved\":4,\"ApproximateNumberOfMessagesToMove\":9,\"StartedTimestamp\":1766000000000},\{}]}")])
+  let q = client(23502)
+  q.allow("u", "partners", ["111122223333"], ["SendMessage"])?
+  assert_eq(next_seen(seen).body, "\{\"QueueUrl\":\"u\",\"Label\":\"partners\",\"AWSAccountIds\":[\"111122223333\"],\"Actions\":[\"SendMessage\"]}")
+  q.disallow("u", "partners")?
+  assert_eq(next_seen(seen).target, "AmazonSQS.RemovePermission")
+
+  assert_eq(q.move_messages("arn:dlq", "arn:q", 5)?, "h1")
+  assert_eq(next_seen(seen).body, "\{\"SourceArn\":\"arn:dlq\",\"DestinationArn\":\"arn:q\",\"MaxNumberOfMessagesPerSecond\":5}")
+  assert_eq(q.cancel_move("h1")?, 4)
+  let moves = q.moves("arn:dlq")?
+  assert_eq("{moves[0].handle} {moves[0].status} {moves[0].source} {moves[0].destination} {moves[0].per_second} {moves[0].moved} {moves[0].to_move} {moves[0].started_ms}", "h1 RUNNING arn:dlq arn:q 5 4 9 1766000000000")
+  assert_eq("[{moves[1].handle}] {moves[1].moved} [{moves[1].failure}]", "[] 0 []")
+}
+
+fn test_pages_are_all_read() -> ! {
+  let seen = pretend(23503, [ok("\{\"QueueUrls\":[\"a\"],\"NextToken\":\"t1\"}"), ok("\{\"QueueUrls\":[\"b\"]}"), ok("\{\"queueUrls\":[\"c\"],\"NextToken\":\"t2\"}"), ok("\{}")])
+  let q = client(23503)
+  assert_eq(q.queues("")?.join(" "), "a b")
+  next_seen(seen)
+  assert_eq(next_seen(seen).body, "\{\"MaxResults\":1000,\"NextToken\":\"t1\"}")
+  assert_eq(q.dead_letter_sources("u")?.join(" "), "c")
+  next_seen(seen)
+  assert_eq(next_seen(seen).body, "\{\"QueueUrl\":\"u\",\"MaxResults\":1000,\"NextToken\":\"t2\"}")
+}
+
+// ================================================================ answers changed on the way
+
+fn test_a_body_changed_on_the_way_is_never_read() {
+  pretend(23504, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"00000000000000000000000000000000\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m1\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"ho\"}]}")])
+  let q = client(23504)
+  assert_eq(said(q.send("u", "hi")), "sqs: the message changed on the way: its MD5 is {md5_hi()}, SQS says 00000000000000000000000000000000")
+  match q.receive("u", sqs.receiving()) {
+    ok(_) -> panic("read")
+    err(e) -> assert_eq(e.message.starts_with("sqs: message m1 changed on the way"), true)
+  }
+}
+
+fn test_attributes_changed_on_the_way() {
+  pretend(23505, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m2\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MD5OfMessageAttributes\":\"0\",\"MessageAttributes\":\{\"city\":\{\"DataType\":\"String\",\"StringValue\":\"Laval\"}}}]}"), ok("\{\"Messages\":[\{\"MessageId\":\"m3\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MessageAttributes\":\{\"b\":\{\"DataType\":\"Binary\",\"BinaryValue\":\"%%%\"}}}]}")])
+  let q = client(23505)
+  match q.send_with("u", "hi", sqs.sending().attribute("city", sqs.text_attribute("Laval"))) {
+    ok(_) -> panic("sent")
+    err(e) -> assert_eq(e.message.starts_with("sqs: its attributes changed on the way"), true)
+  }
+  match q.receive("u", sqs.receiving()) {
+    ok(_) -> panic("read")
+    err(e) -> assert_eq(e.message.starts_with("sqs: message m2's attributes changed on the way"), true)
+  }
+  match q.receive("u", sqs.receiving()) {
+    ok(_) -> panic("read")
+    err(e) -> assert_eq(e.message, "sqs: the attribute b isn't valid base64")
+  }
+}
+
+fn test_a_batch_whose_answers_dont_match() {
+  pretend(23506, [ok("\{\"Successful\":[\{\"Id\":\"zz\",\"MessageId\":\"m\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"SequenceNumber\":\"7\"}],\"Failed\":[\{\"Id\":\"b\",\"Code\":\"InvalidMessageContents\",\"SenderFault\":true}]}")])
+  let q = client(23506)
+  let one: List[sqs.Outgoing] = [sqs.outgoing("a", "hi")]
+  let with_attr: List[sqs.Outgoing] = [sqs.outgoing_with("a", "hi", sqs.sending().attribute("n", sqs.number_attribute(1)))]
+  let two: List[sqs.Outgoing] = [sqs.outgoing("a", "hi"), sqs.outgoing("b", "x")]
+  assert_eq(failed_batch(q.send_batch("u", one)), "Failed: sqs: the answer to SendMessageBatch can't be read")
+  assert_eq(failed_batch(q.send_batch("u", one)).starts_with("Failed: sqs: message a changed on the way"), true)
+  assert_eq(failed_batch(q.send_batch("u", with_attr)).starts_with("Failed: sqs: message a's attributes changed on the way"), true)
+  match q.send_batch("u", two) {
+    ok(b) -> assert_eq("{b.sent[0].entry} {b.sent[0].sequence} {b.failed[0].entry} {b.failed[0].code} {b.failed[0].by_sender} [{b.failed[0].message}]", "a 7 b InvalidMessageContents true []")
+    err(e) -> panic(e.message)
+  }
+}
+
+fn failed_batch(r: sqs.BatchSent!) -> String {
+  match r {
+    ok(_) -> "sent"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn test_batch_entries_are_checked() {
+  let q = client(23599)
+  let same: List[sqs.Outgoing] = [sqs.outgoing("a", "x"), sqs.outgoing("a", "y")]
+  assert_eq(failed_batch(q.send_batch("u", same)), "Invalid: sqs: two messages in the batch share the id a")
+  let bad: List[sqs.Outgoing] = [sqs.outgoing("a b", "x")]
+  assert_eq(failed_batch(q.send_batch("u", bad)), "Invalid: sqs: a batch id has letters, digits, - and _ only: \"a b\"")
+  let long: List[sqs.Outgoing] = [sqs.outgoing(repeat("a", 81), "x")]
+  assert_eq(failed_batch(q.send_batch("u", long)).starts_with("Invalid: sqs: a batch id has 1 to 80 characters"), true)
+  let empty: List[sqs.Outgoing] = [sqs.outgoing("a", "")]
+  assert_eq(failed_batch(q.send_batch("u", empty)), "Invalid: sqs: a message can't be empty")
+  var eleven: List[sqs.Receipt] = []
+  for i in 0..11 {
+    eleven.push(sqs.receipt("r{i}", "x"))
+  }
+  match q.delete_batch("u", eleven) {
+    ok(_) -> panic("sent")
+    err(e) -> assert_eq(e.message, "sqs: a batch has 1 to 10 messages, not 11")
+  }
+  let bad_id: List[sqs.Receipt] = [sqs.receipt("", "x")]
+  match q.change_visibility_batch("u", bad_id, 0) {
+    ok(_) -> panic("sent")
+    err(e) -> assert_eq(e.message, "sqs: a batch id has 1 to 80 characters: \"\"")
+  }
+  match q.delete_batch("u", bad_id) {
+    ok(_) -> panic("sent")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match q.change_visibility_batch("u", [], -1) {
+    ok(_) -> panic("sent")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  let big = repeat("x", 1_048_577)
+  assert_eq(said(q.send("u", big)), "sqs: a message is at most 1 MiB, this one is 1048577 bytes")
+}
+
+// ================================================================ unreadable answers
+
+fn test_every_answer_that_cant_be_read() {
+  var answers: List[http.Response] = []
+  for _ in 0..20 {
+    answers.push(ok("not json"))
+  }
+  pretend(23507, answers)
+  let q = client(23507)
+  let one: List[sqs.Receipt] = [sqs.receipt("a", "r")]
+  let msgs: List[sqs.Outgoing] = [sqs.outgoing("a", "x")]
+  var why: List[String] = []
+  why.push(said(q.send("u", "x")))
+  why.push(said_sent(q.send_batch("u", msgs)))
+  why.push(said_list(q.receive("u", sqs.receiving())))
+  why.push(said_done(q.delete_batch("u", one)))
+  why.push(said_done(q.change_visibility_batch("u", one, 0)))
+  why.push(said(q.create_queue("q", sqs.queue())))
+  why.push(said(q.queue_url("q")))
+  why.push(said(q.queue_url_of("q", "1")))
+  why.push(said_names(q.queues("")))
+  why.push(said_map(q.attributes("u", ["All"])))
+  why.push(said_names(q.dead_letter_sources("u")))
+  why.push(said(q.move_messages("a", "", 0)))
+  why.push(said_int(q.cancel_move("h")))
+  why.push(said_moves(q.moves("a")))
+  why.push(said_map(q.tags("u")))
+  for w in why {
+    if not (w.starts_with("sqs: the answer to ") and w.ends_with(" can't be read")) {
+      print(w)
+    }
+    assert_eq(w.starts_with("sqs: the answer to ") and w.ends_with(" can't be read"), true)
+  }
+  assert_eq(why.len(), 15)
+}
+
+fn test_answers_missing_what_they_need() {
+  pretend(23508, [ok("\{\"Attributes\":\{}}"), ok("\{}"), ok("\{}")])
+  let q = client(23508)
+  assert_eq(said(q.arn("u")), "sqs: the answer to GetQueueAttributes can't be read")
+  assert_eq(said(q.move_messages("a", "", 0)), "sqs: the answer to StartMessageMoveTask can't be read")
+  assert_eq(said_map(q.attributes("u", ["All"])), "0 attributes")
+}
+
+fn said_list(r: List[sqs.Message]!) -> String {
+  match r {
+    ok(v) -> "{v.len()} messages"
+    err(e) -> e.message
+  }
+}
+
+fn said_done(r: sqs.BatchDone!) -> String {
+  match r {
+    ok(_) -> "done"
+    err(e) -> e.message
+  }
+}
+
+fn said_map(r: Map[String, String]!) -> String {
+  match r {
+    ok(v) -> "{v.len()} attributes"
+    err(e) -> e.message
+  }
+}
+
+fn said_int(r: Int!) -> String {
+  match r {
+    ok(v) -> "{v}"
+    err(e) -> e.message
+  }
+}
+
+fn said_moves(r: List[sqs.Move]!) -> String {
+  match r {
+    ok(v) -> "{v.len()} moves"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ AWS's errors
+
+fn test_aws_errors_have_their_kinds() {
+  pretend(23509, [aws_error(400, "QueueDoesNotExist", "The specified queue does not exist."), aws_error(400, "QueueNameExists", "exists"), aws_error(403, "AccessDenied", "no"), aws_error(400, "InvalidParameterValue", "bad")])
+  let q = client(23509)
+  match q.queue_url("x") {
+    ok(_) -> panic("found")
+    err(e) -> {
+      assert_eq(kind(e), "NotFound")
+      assert_eq(e.message, "aws: sqs: The specified queue does not exist. [QueueDoesNotExist]")
+      assert_eq(e.fields["request_id"] ?? "-", "req-1")
+      assert_eq(e.fields["query_code"] ?? "-", "AWS.SimpleQueueService.QueueDoesNotExist")
+    }
+  }
+  assert_eq(failed(q.purge("u")).starts_with("Conflict"), true)
+  assert_eq(failed(q.purge("u")).starts_with("Forbidden"), true)
+  assert_eq(failed(q.purge("u")).starts_with("Invalid"), true)
+}
+
+fn test_throttling_is_tried_again() -> ! {
+  pretend(23510, [aws_error(400, "RequestThrottled", "slow down"), aws_error(500, "InternalError", "oops"), ok("\{\"QueueUrl\":\"u\"}")])
+  let q = client(23510)
+  assert_eq(q.queue_url("x")?, "u")
+}
+
+fn test_attempts_and_the_settings_of_a_client() -> ! {
+  pretend(23511, [aws_error(400, "RequestThrottled", "slow down"), ok("\{\"QueueUrl\":\"u\"}"), ok("\{\"QueueUrl\":\"v\"}")])
+  let q = client(23511).with_attempts(1).with_timeout(5_000).in_region("eu-west-3")
+  assert_eq(failed(q.purge("u")).starts_with("Unavailable"), true)
+  let traced = q.with_session(q.session).traced(fn(attrs) => attrs.join(","), fn(token, attrs) {})
+  assert_eq(traced.queue_url("x")?, "u")
+  env.set("AWS_REGION", "ca-central-1")?
+  env.set("AWS_ACCESS_KEY_ID", "test")?
+  env.set("AWS_SECRET_ACCESS_KEY", "test")?
+  env.set("AWS_EC2_METADATA_DISABLED", "true")?
+  assert_eq(sqs.connect()?.queue_url("x")?, "v")
+}
+
+fn repeat(s: String, n: Int) -> String {
+  var parts: List[String] = []
+  for _ in 0..n {
+    parts.push(s)
+  }
+  parts.join("")
+}
+
+fn said_names(r: List[String]!) -> String {
+  match r {
+    ok(v) -> v.join(" ")
+    err(e) -> e.message
+  }
+}
+
+fn said_sent(r: sqs.BatchSent!) -> String {
+  match r {
+    ok(_) -> "sent"
+    err(e) -> e.message
+  }
+}

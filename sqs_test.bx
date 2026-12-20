@@ -1,0 +1,305 @@
+// Amazon SQS's API against a real implementation of it: ElasticMQ,
+// started by ./test.sh on 127.0.0.1:29324. Each test makes queues of its
+// own, named after it, so tests can run at the same time.
+
+import aws
+import env
+import process
+import sqs
+import time
+
+// A client for the local server; the keys are made up (ElasticMQ takes any).
+fn local() -> sqs.Client {
+  env.set("AWS_ENDPOINT_URL", "http://127.0.0.1:29324") catch e { panic(e.message) }
+  sqs.client(aws.session_with("ca-central-1", aws.credentials("test", "test", "")))
+}
+
+fn fresh(q: sqs.Client, name: String) -> String {
+  q.create_queue(name, sqs.queue()) ?? panic("can't create {name}")
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    _ -> "Failed"
+  }
+}
+
+fn said(r: String!) -> String {
+  match r {
+    ok(v) -> v
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+// ================================================================ messages
+
+fn test_a_message_sent_received_and_deleted() -> ! {
+  let q = local()
+  let url = fresh(q, "plain")
+  let id = q.send(url, "bonjour Montréal")?
+  assert_eq(id.len() > 0, true)
+
+  let got = q.receive(url, sqs.receiving().wait(1_000))?
+  assert_eq(got.len(), 1)
+  assert_eq(got[0].body, "bonjour Montréal")
+  assert_eq(got[0].id, id)
+  assert_eq(got[0].receive_count, 1)
+  assert_eq((got[0].system["SentTimestamp"] ?? "").len() > 0, true)
+
+  q.delete(url, got[0].receipt)?
+  assert_eq(q.receive(url, sqs.receiving())?.len(), 0)
+}
+
+fn test_attributes_text_numbers_and_bytes() -> ! {
+  let q = local()
+  let url = fresh(q, "attributes")
+  let raw = Bytes.from_list([0, 1, 98, 105, 110, 120]) ?? panic("bytes")
+  let s = sqs.sending()
+    .attribute("city", sqs.text_attribute("Québec"))
+    .attribute("cents", sqs.number_attribute(1250))
+    .attribute("blob", sqs.binary_attribute(raw))
+    .attribute("kind", sqs.Attribute("String.order", "new", "".to_bytes()))
+  q.send_with(url, "with attributes", s)?
+
+  let m = q.receive(url, sqs.receiving().wait(1_000))? [0]
+  assert_eq(m.text("city") ?? "-", "Québec")
+  assert_eq(m.text("cents") ?? "-", "1250")
+  assert_eq(m.text("kind") ?? "-", "new")
+  assert_eq(m.text("blob") ?? "binary", "binary")
+  assert_eq(m.text("missing") ?? "none", "none")
+  let blob = m.attributes["blob"] ?? sqs.text_attribute("")
+  assert_eq(blob.binary_value.hex(), raw.hex())
+  assert_eq(blob.is_binary(), true)
+}
+
+fn test_a_delay_hides_a_message_for_a_while() -> ! {
+  let q = local()
+  let url = fresh(q, "delayed")
+  q.send_with(url, "later", sqs.sending().delay(1_500))?
+  assert_eq(q.receive(url, sqs.receiving())?.len(), 0)
+  assert_eq(q.counts(url)?.delayed, 1)
+  time.sleep(2_200)
+  assert_eq(q.receive(url, sqs.receiving())? [0].body, "later")
+}
+
+fn test_a_trace_header_reaches_the_receiver() -> ! {
+  let q = local()
+  let url = fresh(q, "traced")
+  q.send_with(url, "x", sqs.sending().trace_header("Root=1-5759e988-bd862e3fe1be46a994272793"))?
+  let m = q.receive(url, sqs.receiving().wait(1_000))? [0]
+  assert_eq(m.system["AWSTraceHeader"] ?? "-", "Root=1-5759e988-bd862e3fe1be46a994272793")
+}
+
+// ================================================================ batches
+
+fn test_ten_at_once() -> ! {
+  let q = local()
+  let url = fresh(q, "batch")
+  var out: List[sqs.Outgoing] = []
+  for i in 0..9 {
+    out.push(sqs.outgoing("m{i}", "message {i}"))
+  }
+  out.push(sqs.outgoing_with("m9", "message 9", sqs.sending().attribute("last", sqs.text_attribute("yes"))))
+  let sent = q.send_batch(url, out)?
+  assert_eq(sent.sent.len(), 10)
+  assert_eq(sent.failed.len(), 0)
+  assert_eq(sent.sent[0].entry.starts_with("m"), true)
+
+  var receipts: List[sqs.Receipt] = []
+  var seen = 0
+  while seen < 10 {
+    for m in q.receive(url, sqs.receiving().max(10).wait(1_000))? {
+      receipts.push(sqs.receipt("r{seen}", m.receipt))
+      seen += 1
+    }
+  }
+
+  // One receipt made up: that one fails, the others are done.
+  receipts[3] = sqs.receipt("r3", "not-a-receipt")
+  let first: List[sqs.Receipt] = [receipts[0], receipts[1], receipts[2], receipts[3]]
+  let hidden = q.change_visibility_batch(url, first, 60_000)?
+  assert_eq(hidden.done.len(), 3)
+  assert_eq(hidden.failed.len(), 1)
+  assert_eq(hidden.failed[0].entry, "r3")
+  assert_eq(hidden.failed[0].code.len() > 0, true)
+
+  let gone = q.delete_batch(url, receipts)?
+  assert_eq(gone.done.len(), 9)
+  assert_eq(gone.failed[0].entry, "r3")
+}
+
+fn test_batches_are_checked_before_sending() {
+  let q = local()
+  let url = "http://127.0.0.1:29324/000000000000/never-used"
+  match q.send_batch(url, []) {
+    ok(_) -> panic("an empty batch was sent")
+    err(e) -> assert_eq("{kind(e)}: {e.message}", "Invalid: sqs: a batch has 1 to 10 messages, not 0")
+  }
+}
+
+// ================================================================ FIFO
+
+fn test_fifo_keeps_order_per_group_and_deduplicates() -> ! {
+  let q = local()
+  let url = q.create_queue("orders.fifo", sqs.queue().dedup_by_content())?
+  let a = q.send_with(url, "first", sqs.sending().group("customer-7").dedup("o1"))?
+  let b = q.send_with(url, "second", sqs.sending().group("customer-7").dedup("o2"))?
+  assert_eq(a.sequence.len() > 0 and b.sequence.len() > 0, true)
+  assert_eq(a.sequence != b.sequence, true)
+
+  // The same deduplication id again: accepted, not delivered twice.
+  q.send_with(url, "first again", sqs.sending().group("customer-7").dedup("o1"))?
+
+  let got = q.receive(url, sqs.receiving().max(10).wait(1_000).attempt_id("try-1"))?
+  assert_eq(got.len(), 2)
+  assert_eq(got[0].body, "first")
+  assert_eq(got[1].body, "second")
+  assert_eq(got[0].group, "customer-7")
+  assert_eq(got[0].sequence, a.sequence)
+}
+
+fn test_a_fifo_message_needs_its_group() {
+  let q = local()
+  let url = q.create_queue("nogroup.fifo", sqs.queue()) ?? panic("create")
+  match q.send(url, "x") {
+    ok(_) -> panic("sent without a group")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+}
+
+// ================================================================ visibility and waiting
+
+fn test_a_message_not_deleted_comes_back() -> ! {
+  let q = local()
+  let url = fresh(q, "comeback")
+  q.send(url, "again")?
+  let first = q.receive(url, sqs.receiving().visibility(1_000))? [0]
+  assert_eq(q.receive(url, sqs.receiving())?.len(), 0)
+  assert_eq(q.counts(url)?.in_flight, 1)
+  time.sleep(1_600)
+  let second = q.receive(url, sqs.receiving().wait(1_000))? [0]
+  assert_eq(second.id, first.id)
+  assert_eq(second.receive_count, 2)
+
+  // Handed back at once with a visibility of 0.
+  q.change_visibility(url, second.receipt, 0)?
+  assert_eq(q.receive(url, sqs.receiving().wait(1_000))?.len(), 1)
+}
+
+fn later(q: sqs.Client, url: String) {
+  time.sleep(500)
+  q.send(url, "arrived") catch e { panic(e.message) }
+}
+
+fn test_long_polling_answers_when_a_message_arrives() -> ! {
+  let q = local()
+  let url = fresh(q, "longpoll")
+  let start = time.now_ms()
+  assert_eq(q.receive(url, sqs.receiving().wait(1_000))?.len(), 0)
+  assert_eq(time.now_ms() - start >= 900, true)
+
+  let sender = spawn later(q, url)
+  let got = q.receive(url, sqs.receiving().wait(10_000))?
+  assert_eq(got[0].body, "arrived")
+  process.wait(sender)
+}
+
+fn test_visibility_is_checked() -> ! {
+  let q = local()
+  match q.change_visibility("http://127.0.0.1:29324/000000000000/x", "r", 43_200_001) {
+    ok -> panic("accepted")
+    err(e) -> assert_eq(e.message, "sqs: a visibility timeout is 0 to 12 hours, not 43200001 ms")
+  }
+}
+
+// ================================================================ queues
+
+fn test_queues_found_listed_changed_and_deleted() -> ! {
+  let q = local()
+  let a = fresh(q, "listed-a")
+  fresh(q, "listed-b")
+  assert_eq(q.queue_url("listed-a")?, a)
+  assert_eq(q.queues("listed-")?.len(), 2)
+  assert_eq(q.queues("")?.len() >= 2, true)
+
+  q.set_attributes(a, sqs.queue().visibility(45_000).delay(2_000).wait(1_000).tag("team", "billing"))?
+  let attrs = q.attributes(a, ["All"])?
+  assert_eq(attrs["VisibilityTimeout"] ?? "-", "45")
+  assert_eq(attrs["DelaySeconds"] ?? "-", "2")
+  assert_eq(attrs["ReceiveMessageWaitTimeSeconds"] ?? "-", "1")
+  assert_eq(q.arn(a)?.ends_with(":listed-a"), true)
+  assert_eq(q.tags(a)? ["team"] ?? "-", "billing")
+
+  q.delete_queue(a)?
+  match q.queue_url("listed-a") {
+    ok(_) -> panic("still there")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+}
+
+fn test_a_queue_that_isnt_there() {
+  let q = local()
+  assert_eq(said(q.queue_url("never-made")).starts_with("NotFound: aws: sqs: "), true)
+}
+
+fn test_purging_empties_a_queue() -> ! {
+  let q = local()
+  let url = fresh(q, "purged")
+  q.send(url, "a")?
+  q.send(url, "b")?
+  q.purge(url)?
+  assert_eq(q.counts(url)?.waiting, 0)
+}
+
+fn test_queue_names_are_checked() {
+  let q = local()
+  assert_eq(said(q.create_queue("not ok", sqs.queue())), "Invalid: sqs: a queue's name has letters, digits, - and _ only (and .fifo at the end): \"not ok\"")
+  assert_eq(said(q.create_queue(".fifo", sqs.queue())), "Invalid: sqs: a queue's name has 1 to 80 characters: \".fifo\"")
+}
+
+fn test_bodies_are_checked() {
+  let q = local()
+  let url = "http://127.0.0.1:29324/000000000000/x"
+  assert_eq(said(q.send(url, "")), "Invalid: sqs: a message can't be empty")
+  let bell = Bytes.from_list([104, 7]) ?? panic("bytes")
+  assert_eq(said(q.send(url, bell.to_string() ?? "")), "Invalid: sqs: SQS doesn't take the control character 7 in a message: encode it (base64, JSON)")
+}
+
+// ================================================================ dead letters and tags
+
+fn test_dead_letters_and_moving_them_back() -> ! {
+  let q = local()
+  let dlq = fresh(q, "dead")
+  let dlq_arn = q.arn(dlq)?
+  let url = q.create_queue("dying", sqs.queue().dead_letters(dlq_arn, 1).visibility(1_000))?
+  assert_eq(q.dead_letter_sources(dlq)?.join(" "), url)
+
+  q.send(url, "poison")?
+  assert_eq(q.receive(url, sqs.receiving().wait(1_000))?.len(), 1)
+  time.sleep(1_500)
+  // The second receive finds it gone to the dead-letter queue.
+  assert_eq(q.receive(url, sqs.receiving().wait(1_000))?.len(), 0)
+  assert_eq(q.receive(dlq, sqs.receiving().visibility(0).wait(1_000))? [0].body, "poison")
+
+  let handle = q.move_messages(dlq_arn, "", 0)?
+  assert_eq(handle.len() > 0, true)
+  let back = q.receive(url, sqs.receiving().wait(2_000))?
+  assert_eq(back[0].body, "poison")
+}
+
+fn test_tags() -> ! {
+  let q = local()
+  let url = q.create_queue("tagged", sqs.queue().tag("team", "billing").tag("city", "Montreal"))?
+  assert_eq(q.tags(url)? ["city"] ?? "-", "Montreal")
+  q.tag(url, {"city": "Laval"})?
+  q.untag(url, ["team"])?
+  let tags = q.tags(url)?
+  assert_eq(tags["city"] ?? "-", "Laval")
+  assert_eq(tags["team"] ?? "gone", "gone")
+}
