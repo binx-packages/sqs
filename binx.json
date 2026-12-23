@@ -3,5 +3,12 @@
   "license": "Apache-2.0",
   "dependencies": {
     "aws": "github.com/binx-packages/aws@main"
+  },
+  "permissions": {
+    "aws": [
+      "network",
+      "files",
+      "environment"
+    ]
   }
 }
