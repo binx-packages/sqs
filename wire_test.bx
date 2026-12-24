@@ -149,17 +149,17 @@ fn test_pages_are_all_read() -> ! {
   let seen = pretend(23503, [ok("\{\"QueueUrls\":[\"a\"],\"NextToken\":\"t1\"}"), ok("\{\"QueueUrls\":[\"b\"]}"), ok("\{\"queueUrls\":[\"c\"],\"NextToken\":\"t2\"}"), ok("\{}")])
   let q = client(23503)
   assert_eq(q.queues("")?.join(" "), "a b")
-  next_seen(seen)
+  let _ = next_seen(seen)
   assert_eq(next_seen(seen).body, "\{\"MaxResults\":1000,\"NextToken\":\"t1\"}")
   assert_eq(q.dead_letter_sources("u")?.join(" "), "c")
-  next_seen(seen)
+  let _ = next_seen(seen)
   assert_eq(next_seen(seen).body, "\{\"QueueUrl\":\"u\",\"MaxResults\":1000,\"NextToken\":\"t2\"}")
 }
 
 // ================================================================ answers changed on the way
 
 fn test_a_body_changed_on_the_way_is_never_read() {
-  pretend(23504, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"00000000000000000000000000000000\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m1\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"ho\"}]}")])
+  let _ = pretend(23504, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"00000000000000000000000000000000\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m1\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"ho\"}]}")])
   let q = client(23504)
   assert_eq(said(q.send("u", "hi")), "sqs: the message changed on the way: its MD5 is {md5_hi()}, SQS says 00000000000000000000000000000000")
   match q.receive("u", sqs.receiving()) {
@@ -169,7 +169,7 @@ fn test_a_body_changed_on_the_way_is_never_read() {
 }
 
 fn test_attributes_changed_on_the_way() {
-  pretend(23505, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m2\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MD5OfMessageAttributes\":\"0\",\"MessageAttributes\":\{\"city\":\{\"DataType\":\"String\",\"StringValue\":\"Laval\"}}}]}"), ok("\{\"Messages\":[\{\"MessageId\":\"m3\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MessageAttributes\":\{\"b\":\{\"DataType\":\"Binary\",\"BinaryValue\":\"%%%\"}}}]}")])
+  let _ = pretend(23505, [ok("\{\"MessageId\":\"m1\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}"), ok("\{\"Messages\":[\{\"MessageId\":\"m2\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MD5OfMessageAttributes\":\"0\",\"MessageAttributes\":\{\"city\":\{\"DataType\":\"String\",\"StringValue\":\"Laval\"}}}]}"), ok("\{\"Messages\":[\{\"MessageId\":\"m3\",\"ReceiptHandle\":\"r\",\"MD5OfBody\":\"{md5_hi()}\",\"Body\":\"hi\",\"MessageAttributes\":\{\"b\":\{\"DataType\":\"Binary\",\"BinaryValue\":\"%%%\"}}}]}")])
   let q = client(23505)
   match q.send_with("u", "hi", sqs.sending().attribute("city", sqs.text_attribute("Laval"))) {
     ok(_) -> panic("sent")
@@ -186,7 +186,7 @@ fn test_attributes_changed_on_the_way() {
 }
 
 fn test_a_batch_whose_answers_dont_match() {
-  pretend(23506, [ok("\{\"Successful\":[\{\"Id\":\"zz\",\"MessageId\":\"m\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"SequenceNumber\":\"7\"}],\"Failed\":[\{\"Id\":\"b\",\"Code\":\"InvalidMessageContents\",\"SenderFault\":true}]}")])
+  let _ = pretend(23506, [ok("\{\"Successful\":[\{\"Id\":\"zz\",\"MessageId\":\"m\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"MD5OfMessageAttributes\":\"0\"}]}"), ok("\{\"Successful\":[\{\"Id\":\"a\",\"MessageId\":\"m\",\"MD5OfMessageBody\":\"{md5_hi()}\",\"SequenceNumber\":\"7\"}],\"Failed\":[\{\"Id\":\"b\",\"Code\":\"InvalidMessageContents\",\"SenderFault\":true}]}")])
   let q = client(23506)
   let one: List[sqs.Outgoing] = [sqs.outgoing("a", "hi")]
   let with_attr: List[sqs.Outgoing] = [sqs.outgoing_with("a", "hi", sqs.sending().attribute("n", sqs.number_attribute(1)))]
@@ -249,7 +249,7 @@ fn test_every_answer_that_cant_be_read() {
   for _ in 0..20 {
     answers.push(ok("not json"))
   }
-  pretend(23507, answers)
+  let _ = pretend(23507, answers)
   let q = client(23507)
   let one: List[sqs.Receipt] = [sqs.receipt("a", "r")]
   let msgs: List[sqs.Outgoing] = [sqs.outgoing("a", "x")]
@@ -279,7 +279,7 @@ fn test_every_answer_that_cant_be_read() {
 }
 
 fn test_answers_missing_what_they_need() {
-  pretend(23508, [ok("\{\"Attributes\":\{}}"), ok("\{}"), ok("\{}")])
+  let _ = pretend(23508, [ok("\{\"Attributes\":\{}}"), ok("\{}"), ok("\{}")])
   let q = client(23508)
   assert_eq(said(q.arn("u")), "sqs: the answer to GetQueueAttributes can't be read")
   assert_eq(said(q.move_messages("a", "", 0)), "sqs: the answer to StartMessageMoveTask can't be read")
@@ -324,7 +324,7 @@ fn said_moves(r: List[sqs.Move]!) -> String {
 // ================================================================ AWS's errors
 
 fn test_aws_errors_have_their_kinds() {
-  pretend(23509, [aws_error(400, "QueueDoesNotExist", "The specified queue does not exist."), aws_error(400, "QueueNameExists", "exists"), aws_error(403, "AccessDenied", "no"), aws_error(400, "InvalidParameterValue", "bad")])
+  let _ = pretend(23509, [aws_error(400, "QueueDoesNotExist", "The specified queue does not exist."), aws_error(400, "QueueNameExists", "exists"), aws_error(403, "AccessDenied", "no"), aws_error(400, "InvalidParameterValue", "bad")])
   let q = client(23509)
   match q.queue_url("x") {
     ok(_) -> panic("found")
@@ -341,13 +341,13 @@ fn test_aws_errors_have_their_kinds() {
 }
 
 fn test_throttling_is_tried_again() -> ! {
-  pretend(23510, [aws_error(400, "RequestThrottled", "slow down"), aws_error(500, "InternalError", "oops"), ok("\{\"QueueUrl\":\"u\"}")])
+  let _ = pretend(23510, [aws_error(400, "RequestThrottled", "slow down"), aws_error(500, "InternalError", "oops"), ok("\{\"QueueUrl\":\"u\"}")])
   let q = client(23510)
   assert_eq(q.queue_url("x")?, "u")
 }
 
 fn test_attempts_and_the_settings_of_a_client() -> ! {
-  pretend(23511, [aws_error(400, "RequestThrottled", "slow down"), ok("\{\"QueueUrl\":\"u\"}"), ok("\{\"QueueUrl\":\"v\"}")])
+  let _ = pretend(23511, [aws_error(400, "RequestThrottled", "slow down"), ok("\{\"QueueUrl\":\"u\"}"), ok("\{\"QueueUrl\":\"v\"}")])
   let q = client(23511).with_attempts(1).with_timeout(5_000).in_region("eu-west-3")
   assert_eq(failed(q.purge("u")).starts_with("Unavailable"), true)
   let traced = q.with_session(q.session).traced(fn(attrs) => attrs.join(","), fn(token, attrs) {})

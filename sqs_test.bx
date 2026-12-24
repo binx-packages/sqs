@@ -223,7 +223,7 @@ fn test_visibility_is_checked() -> ! {
 fn test_queues_found_listed_changed_and_deleted() -> ! {
   let q = local()
   let a = fresh(q, "listed-a")
-  fresh(q, "listed-b")
+  let _ = fresh(q, "listed-b")
   assert_eq(q.queue_url("listed-a")?, a)
   assert_eq(q.queues("listed-")?.len(), 2)
   assert_eq(q.queues("")?.len() >= 2, true)
