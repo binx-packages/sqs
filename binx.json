@@ -2,7 +2,7 @@
   "name": "sqs",
   "license": "Apache-2.0",
   "dependencies": {
-    "aws": "github.com/binx-packages/aws@main"
+    "aws": "github.com/binx-packages/aws@0.1.0"
   },
   "permissions": {
     "aws": [
