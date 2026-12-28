@@ -4,7 +4,7 @@
 # Amazon SQS itself can't run on a laptop, so the tests use ElasticMQ, an
 # implementation of SQS's API, in Docker: 1.7.1 by default; another with
 # ELASTICMQ_VERSION=1.6.16 ./test.sh, and both with ./test.sh --all.
-# Pretend servers (wire_test.bx) play what ElasticMQ can't: AWS's own
+# Pretend servers (tests/wire_test.bx) play what ElasticMQ can't: AWS's own
 # errors, throttling, answers changed on the way.
 #
 # The server listens on 127.0.0.1:29324.
